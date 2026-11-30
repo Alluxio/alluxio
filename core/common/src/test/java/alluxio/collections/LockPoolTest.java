@@ -22,6 +22,9 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -140,5 +143,41 @@ public class LockPoolTest {
     assertTrue(lock0.hasSameLock(mPool.get(0, LockMode.READ)));
     assertTrue(lock1.hasSameLock(mPool.get(50, LockMode.READ)));
     assertTrue(lock2.hasSameLock(mPool.get(100, LockMode.READ)));
+  }
+
+  @Test(timeout = 30000)
+  public void evictorDoesNotRemoveReacquiredLockTest() throws Exception {
+    // Fill the pool up to the high watermark and release every lock so all entries
+    // become eviction candidates.
+    for (int key = 0; key < HIGH_WATERMARK; key++) {
+      mPool.get(key, LockMode.READ).close();
+    }
+    final CountDownLatch poisoned = new CountDownLatch(1);
+    final CountDownLatch resume = new CountDownLatch(1);
+    final AtomicReference<Integer> poisonedKey = new AtomicReference<>();
+    mPool.setBeforeRemoveHook(key -> {
+      poisonedKey.set(key);
+      poisoned.countDown();
+      try {
+        resume.await(10, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    // Push the pool over the high watermark to trigger eviction, keeping the trigger key
+    // held so that it is not itself evicted.
+    try (LockResource trigger = mPool.get(HIGH_WATERMARK, LockMode.READ)) {
+      assertTrue(poisoned.await(10, TimeUnit.SECONDS));
+      mPool.setBeforeRemoveHook(null);
+      int key = poisonedKey.get();
+      // Re-acquire the poisoned key: since its ref count is MIN_VALUE, get() creates a new
+      // Resource to replace the evicted candidate. The evictor must then leave this
+      // re-created, in-use entry alone.
+      try (LockResource reacquired = mPool.get(key, LockMode.READ)) {
+        resume.countDown();
+        CommonUtils.waitFor("Eviction to finish", () -> mPool.size() <= LOW_WATERMARK);
+        assertTrue(mPool.containsKey(key));
+      }
+    }
   }
 }
