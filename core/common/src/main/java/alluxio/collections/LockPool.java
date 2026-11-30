@@ -40,6 +40,7 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -66,6 +67,13 @@ public class LockPool<K> implements Closeable {
   private final Condition mOverHighWatermark = mEvictLock.newCondition();
   private final ExecutorService mEvictor;
   private final Future<?> mEvictorTask;
+
+  /**
+   * Test-only hook invoked by the evictor after a key has been marked for eviction and before
+   * it is removed from the pool, so tests can deterministically race a concurrent re-acquisition
+   * of the key against its removal. Null by default.
+   */
+  private volatile Consumer<K> mBeforeRemoveHook = null;
 
   /**
    * Constructor for a lock pool.
@@ -97,6 +105,11 @@ public class LockPool<K> implements Closeable {
       Thread.currentThread().interrupt();
       throw new IOException("Failed to await LockPool evictor termination", e);
     }
+  }
+
+  @VisibleForTesting
+  void setBeforeRemoveHook(Consumer<K> hook) {
+    mBeforeRemoveHook = hook;
   }
 
   private final class Evictor implements Runnable {
@@ -165,8 +178,13 @@ public class LockPool<K> implements Closeable {
             candidate.mIsAccessed = false;
           } else {
             if (candidate.mRefCount.compareAndSet(0, Integer.MIN_VALUE)) {
-              mIterator.remove();
-              numToEvict--;
+              Consumer<K> beforeRemoveHook = mBeforeRemoveHook;
+              if (beforeRemoveHook != null) {
+                beforeRemoveHook.accept(candidateMapEntry.getKey());
+              }
+              if (mPool.remove(candidateMapEntry.getKey(), candidate)) {
+                numToEvict--;
+              }
             }
           }
         }
