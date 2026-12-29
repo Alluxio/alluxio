@@ -107,7 +107,6 @@ public class AuthorizationV4Validator {
     byte[] kRegion = sign(kDate, regionName);
     byte[] kService = sign(kRegion, serviceName);
     byte[] kSigning = sign(kService, AWS4_TERMINATOR);
-    LOG.info(Hex.encode(kSigning));
     return kSigning;
   }
 }
